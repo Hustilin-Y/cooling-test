@@ -1,0 +1,7 @@
+# Third-party tools are downloaded by setup-tools.bat (pinned versions, SHA256-checked)
+tools/
+# Test runs from your own machine
+results/
+# Built online package
+dist/
+online.flag

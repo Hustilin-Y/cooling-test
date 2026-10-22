@@ -1,0 +1,72 @@
+﻿Прогон: SHIBAPC / метка 'after' / комната 22.5 C / 2026-10-17 19:09:17
+Окно усреднения: последние 300 с каждой фазы (или вся фаза, если она короче).
+Нагрузка GPU: пресет 'max', FurMark 2560x1440 полный экран, фактически 2560x1440
+Cinebench R23 Multi: 8112 pts
+
+== Простой [ok] 600 с из 600 с 
+   Метрика                   Средн.     Макс.   Ср.-комн. Макс.-комн.
+   GPU Core                    27.5      30.0         5.0         7.5  C
+   GPU Hot Spot                38.0      43.5        15.5        21.0  C
+   GPU Memory Junction         36.4      42.0        13.9        19.5  C
+   GPU Power                   26.3      88.3                          W
+   GPU Core Clock             226.5    1770.0                          MHz
+   GPU Load                    14.8      20.0                          %
+   GPU Fan                    107.7    1209.0                          RPM
+   GPU Fan Duty                 2.6      36.0                          %
+   CPU Package                 38.5      54.0        16.0        31.5  C
+   CPU Core Max                38.6      54.0        16.1        31.5  C
+   CPU Power                   28.7      50.1                          W
+   CPU Clock                 4295.4    4295.4                          MHz
+   CPU Load                     7.2      38.4                          %
+   GPU Hot Spot - Core         10.5      13.5                          C
+
+== FurMark 2 (GPU) [ok] 905 с из 900 с 
+   Метрика                   Средн.     Макс.   Ср.-комн. Макс.-комн.
+   GPU Core                    67.0      67.0        44.5        44.5  C
+   GPU Hot Spot                84.6      85.3        62.1        62.8  C
+   GPU Memory Junction         89.6      92.0        67.1        69.5  C
+   GPU Power                  339.0     339.6                          W
+   GPU Core Clock            1587.2    1605.0                          MHz
+   GPU Load                    99.0     100.0                          %
+   GPU Fan                   1608.2    1617.0                          RPM
+   GPU Fan Duty                47.0      47.0                          %
+   CPU Package                 43.7      53.0        21.2        30.5  C
+   CPU Core Max                43.7      54.0        21.2        31.5  C
+   CPU Power                   20.1      35.8                          W
+   CPU Clock                 4295.4    4295.4                          MHz
+   CPU Load                     5.9      23.1                          %
+   GPU Hot Spot - Core         17.6      18.3                          C
+
+== Пауза [ok] 180 с из 180 с 
+   Метрика                   Средн.     Макс.   Ср.-комн. Макс.-комн.
+   GPU Core                    38.0      56.0        15.5        33.5  C
+   GPU Hot Spot                48.5      68.7        26.0        46.2  C
+   GPU Memory Junction         54.1      78.0        31.6        55.5  C
+   GPU Power                   30.5     104.4                          W
+   GPU Core Clock             238.1    1770.0                          MHz
+   GPU Load                    15.4      21.0                          %
+   GPU Fan                   1224.5    1619.0                          RPM
+   GPU Fan Duty                36.4      46.0                          %
+   CPU Package                 42.0      54.0        19.5        31.5  C
+   CPU Core Max                42.0      54.0        19.5        31.5  C
+   CPU Power                   27.0      42.1                          W
+   CPU Clock                 4295.4    4295.4                          MHz
+   CPU Load                     5.6      19.8                          %
+   GPU Hot Spot - Core         10.6      12.7                          C
+
+== Cinebench R23 (CPU) [ok] 720 с из 600 с 
+   Метрика                   Средн.     Макс.   Ср.-комн. Макс.-комн.
+   GPU Core                    28.0      30.0         5.5         7.5  C
+   GPU Hot Spot                38.7      41.5        16.2        19.0  C
+   GPU Memory Junction         38.0      42.0        15.5        19.5  C
+   GPU Power                   25.6      59.5                          W
+   GPU Core Clock             215.2    1770.0                          MHz
+   GPU Load                     4.1      32.0                          %
+   GPU Fan                      0.0       0.0                          RPM
+   GPU Fan Duty                 0.0       0.0                          %
+   CPU Package                 67.5      69.0        45.0        46.5  C
+   CPU Core Max                67.5      69.0        45.0        46.5  C
+   CPU Power                   99.9     102.0                          W
+   CPU Clock                 4295.4    4295.4                          MHz
+   CPU Load                    99.2     100.0                          %
+   GPU Hot Spot - Core         10.7      11.5                          C
