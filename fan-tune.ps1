@@ -10,6 +10,7 @@ param(
 )
 
 . (Join-Path $PSScriptRoot 'lib\common.ps1')
+. (Join-Path $PSScriptRoot 'lib\tools.ps1')
 
 $LostSec = 5
 

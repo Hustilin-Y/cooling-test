@@ -7,10 +7,24 @@ $ErrorActionPreference = 'Stop'
 $script:KitRoot = Split-Path -Parent $PSScriptRoot
 $script:Inv = [System.Globalization.CultureInfo]::InvariantCulture
 
-# Онлайн-версия (файл online.flag рядом со скриптами): утилиты качаются во временную папку и удаляются после теста.
+# PowerShell reads [ ] in paths as wildcards, so files in such a folder would silently not be found.
+if ($script:KitRoot -match '[\[\]]') {
+    Write-Host "[x] Путь к набору содержит квадратные скобки: $($script:KitRoot). Переименуйте папку и запустите снова." -ForegroundColor Red
+    Start-Sleep -Seconds 10   # the window started by the .bat closes at once otherwise
+    exit 1
+}
+
+# The elevated online run loads code from its tools folder, so the folder must not be writable without admin rights.
+# %TEMP% is, and anything there could be replaced before we start it. Install-KitTools sets the permissions.
+function Get-OnlineToolsDir {
+    if (Test-IsAdmin) { Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'cooling-test-tools' }
+    else { Join-Path ([IO.Path]::GetTempPath()) 'cooling-test-tools' }
+}
+
+# Онлайн-версия (файл online.flag рядом со скриптами): утилиты качаются в отдельную папку и удаляются после теста.
 function Get-KitPaths {
     $online = Test-Path (Join-Path $script:KitRoot 'online.flag')
-    $tools = if ($online) { Join-Path ([IO.Path]::GetTempPath()) 'cooling-test-tools' } else { Join-Path $script:KitRoot 'tools' }
+    $tools = if ($online) { Get-OnlineToolsDir } else { Join-Path $script:KitRoot 'tools' }
     [pscustomobject]@{
         Root       = $script:KitRoot
         Online     = $online
@@ -20,7 +34,9 @@ function Get-KitPaths {
         LhmDll     = Join-Path $tools 'LibreHardwareMonitor\LibreHardwareMonitorLib.dll'
         PawnSetup  = Join-Path $tools 'PawnIO\PawnIO_setup.exe'
         # Маркер — в папке набора, а не в tools: онлайн-версия удаляет tools, а маркер нужен для дочистки после сбоя.
-        PawnMarker = Join-Path $script:KitRoot 'pawnio-installed-by-kit.txt'
+        # One per PC: the kit travels on a flash drive, and PCs must not overwrite each other's markers.
+        PawnMarker = Join-Path $script:KitRoot "pawnio-installed-by-kit_$(Get-SafeName $env:COMPUTERNAME).txt"
+        LegacyPawnMarker = Join-Path $script:KitRoot 'pawnio-installed-by-kit.txt'
         FurMarkExe = Join-Path $tools 'FurMark\furmark.exe'
         CinebenchExe = Join-Path $tools 'CinebenchR23\Cinebench.exe'
     }
@@ -42,7 +58,7 @@ function Format-Num($v, [int]$digits = 1) {
 }
 
 function Get-SafeName([string]$s) {
-    $r = ($s -replace '[\\/:*?"<>|\s]+', '-').Trim('-')
+    $r = ($s -replace '[\\/:*?"<>|\[\]\s]+', '-').Trim('-', '.')
     if (-not $r) { $r = 'run' }
     $r
 }
@@ -237,6 +253,24 @@ function Get-PawnIoInfs {
         Select-String -SimpleMatch 'PawnIO' -List | ForEach-Object { [IO.Path]::GetFileName($_.Path) })
 }
 
+# Runs a native tool quietly and returns its exit code. With ErrorActionPreference = Stop any stderr line would
+# become an exception and leave the driver half-removed.
+function Invoke-Quiet([string]$exe, [string[]]$arguments) {
+    $ErrorActionPreference = 'Continue'
+    & $exe @arguments *> $null
+    $LASTEXITCODE
+}
+
+# True if the kit installed PawnIO on this PC and has not removed it yet.
+function Test-PawnMarker {
+    $p = Get-KitPaths
+    if (Test-Path $p.LegacyPawnMarker) {
+        $owner = [string](Get-Content $p.LegacyPawnMarker -ErrorAction SilentlyContinue | Select-Object -First 1)
+        if ($owner.Trim() -eq $env:COMPUTERNAME) { Move-Item $p.LegacyPawnMarker $p.PawnMarker -Force }
+    }
+    Test-Path $p.PawnMarker
+}
+
 # absent — нет; installed — установлен; pending — удалён, но модуль ещё в памяти до перезагрузки.
 function Get-PawnIoState {
     $svc = Get-ItemProperty $script:PawnServiceKey -ErrorAction SilentlyContinue
@@ -253,8 +287,8 @@ function Install-PawnIoTemporary {
         'installed' { Write-Info 'PawnIO уже установлен в системе — используем его и не трогаем.'; return $false }
         'pending'   { Write-Info 'PawnIO уже удалён, но ещё загружен до перезагрузки — используем, ставить не нужно.'; return $false }
     }
-    if (-not (Test-Path $p.PawnSetup)) {
-        Write-Warn2 "Нет $($p.PawnSetup) — датчики CPU и материнской платы читаться не будут."
+    if (-not (Test-KitTool 'pawnio')) {
+        Write-Warn2 "Нет исправного $($p.PawnSetup) — датчики CPU и материнской платы читаться не будут."
         return $false
     }
     Write-Info 'Временно устанавливаю драйвер PawnIO (подписан Microsoft, после теста будет удалён)...'
@@ -262,6 +296,8 @@ function Install-PawnIoTemporary {
     Set-Content -Path $p.PawnMarker -Value $env:COMPUTERNAME -Encoding UTF8
     $proc = Start-Process -FilePath $p.PawnSetup -ArgumentList '-install', '-silent' -Wait -PassThru -WindowStyle Hidden
     if ((Get-PawnIoState) -eq 'installed') {
+        # Remember our driver packages, so that cleanup does not touch one that another program adds later.
+        Set-Content -Path $p.PawnMarker -Value (@($env:COMPUTERNAME) + @(Get-PawnIoInfs)) -Encoding UTF8
         Write-Ok 'PawnIO установлен.'
         return $true
     }
@@ -275,19 +311,24 @@ function Install-PawnIoTemporary {
 # на лету (NOT_STOPPABLE). Поэтому дочищаем сами: пакет из DriverStore и службу; модуль уйдёт из памяти при перезагрузке.
 function Uninstall-PawnIoIfOurs {
     $p = Get-KitPaths
-    if (-not (Test-Path $p.PawnMarker)) { return }
-    $owner = (Get-Content $p.PawnMarker -ErrorAction SilentlyContinue | Select-Object -First 1)
-    if ($owner -and $owner.Trim() -ne $env:COMPUTERNAME) {
-        Write-Warn2 "Маркер PawnIO от другого ПК ($owner) — здесь ничего не удаляю."
-        return
-    }
+    if (-not (Test-PawnMarker)) { return }
     if ((Get-PawnIoState) -eq 'installed') {
         Write-Info 'Удаляю временно установленный PawnIO...'
-        if ((Test-Path $script:PawnUninstallKey) -and (Test-Path $p.PawnSetup)) {
+        # No packages in the marker: the install was interrupted, so everything of PawnIO here is ours.
+        $ours = @(Get-Content $p.PawnMarker | Select-Object -Skip 1 | Where-Object { $_ })
+        $foreign = @(Get-PawnIoInfs | Where-Object { $ours -and $ours -notcontains $_ })
+        if (-not $foreign -and (Test-Path $script:PawnUninstallKey) -and (Test-KitTool 'pawnio')) {
             Start-Process -FilePath $p.PawnSetup -ArgumentList '-uninstall', '-silent' -Wait -WindowStyle Hidden | Out-Null
         }
-        foreach ($inf in Get-PawnIoInfs) { & pnputil.exe /delete-driver $inf /uninstall /force *> $null }
-        if (Test-Path $script:PawnServiceKey) { & sc.exe delete PawnIO *> $null }
+        foreach ($inf in Get-PawnIoInfs) {
+            if ($foreign -notcontains $inf) { [void](Invoke-Quiet 'pnputil.exe' @('/delete-driver', $inf, '/uninstall', '/force')) }
+        }
+        if ($foreign) {
+            Write-Warn2 'PawnIO за это время поставила другая программа, её драйвер не трогаю.'
+            Remove-Item $p.PawnMarker -ErrorAction SilentlyContinue
+            return
+        }
+        if (Test-Path $script:PawnServiceKey) { [void](Invoke-Quiet 'sc.exe' @('delete', 'PawnIO')) }
     }
     $state = Get-PawnIoState
     if ($state -eq 'installed') {
@@ -305,6 +346,7 @@ function Import-Lhm {
     $p = Get-KitPaths
     if (-not (Test-Path $p.LhmDll)) { throw "Не найден $($p.LhmDll). Запустите setup-tools.bat на ПК с интернетом." }
     if (-not ('LibreHardwareMonitor.Hardware.Computer' -as [type])) {
+        if (-not (Test-KitTool 'lhm')) { throw "Файлы в $($p.LhmDir) изменены или неполные. Запустите setup-tools.bat ещё раз." }
         $dir = $p.LhmDir
         # Зависимости LHM (System.Memory и др.) ищем в его папке: у PowerShell нет binding redirect'ов из LibreHardwareMonitor.exe.config.
         $handler = [ResolveEventHandler] {

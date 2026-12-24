@@ -14,7 +14,7 @@ New-Item -ItemType Directory -Force (Join-Path $stage 'lib') | Out-Null
 $files = @('run-test.ps1', 'check-sensors.ps1', 'compare.ps1', 'summarize.ps1', 'cleanup.ps1',
            'run-test.bat', 'check-sensors.bat', 'compare.bat', 'cleanup.bat')
 foreach ($f in $files) { Copy-Item (Join-Path $root $f) $stage }
-Copy-Item (Join-Path $root 'lib\*.ps1') (Join-Path $stage 'lib')
+Copy-Item (Join-Path $root 'lib\*') (Join-Path $stage 'lib')
 Set-Content (Join-Path $stage 'online.flag') 'Онлайн-версия: утилиты скачиваются во временную папку и удаляются после теста.' -Encoding UTF8
 Copy-Item (Join-Path $root 'README-online.txt') (Join-Path $stage 'README.txt')
 

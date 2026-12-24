@@ -5,3 +5,5 @@ results/
 # Built online package
 dist/
 online.flag
+# Left behind when a test window is closed, holds the PC name
+pawnio-installed-by-kit*.txt

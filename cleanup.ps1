@@ -11,9 +11,9 @@ Get-CimInstance Win32_Process -Filter "Name='furmark.exe' OR Name='Cinebench.exe
     Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) } |
     ForEach-Object { Write-Info "Закрываю $($_.Name) (PID $($_.ProcessId))"; Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
-if (Test-Path $paths.PawnMarker) {
+if (Test-PawnMarker) {
     # Онлайн-версия могла уже удалить tools — штатный деинсталлятор PawnIO нужен для чистого удаления.
-    if ($paths.Online -and -not (Test-Path $paths.PawnSetup) -and (Get-PawnIoState) -eq 'installed') {
+    if ($paths.Online -and -not (Test-KitTool 'pawnio') -and (Get-PawnIoState) -eq 'installed') {
         try { [void](Install-KitTools -Only 'pawnio') } catch { Write-Warn2 "Не удалось скачать деинсталлятор PawnIO: $($_.Exception.Message)" }
     }
     Uninstall-PawnIoIfOurs
@@ -25,7 +25,7 @@ else {
         'installed' { Write-Info 'PawnIO установлен, но не этим набором (нет маркера) — не трогаю.' }
     }
 }
-if ($paths.Online -and (Test-Path (Join-Path $paths.Tools 'cooling-test-tools.txt'))) {
+if (Test-OwnToolsDir) {
     Remove-Item -LiteralPath $paths.Tools -Recurse -Force -ErrorAction SilentlyContinue
     if (Test-Path $paths.Tools) { Write-Warn2 "Не удалось удалить $($paths.Tools) — закройте окна теста и повторите." }
     else { Write-Ok "Скачанные утилиты удалены ($($paths.Tools))." }
