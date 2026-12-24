@@ -82,11 +82,21 @@ verifies SHA256:
 | FurMark 2 | 2.10.2 | GPU load |
 | Cinebench R23 | R23 | CPU load |
 
+Before every run the kit checks the tool files against `lib\tool-hashes.txt` and refuses to start a tool that is
+changed, incomplete or has an extra DLL. Run `setup-tools.bat` again to repair it.
+
 ## Online version
 
 `build-online.ps1` builds `dist\cooling-test-online.zip` (about 30 KB, scripts only) that can be sent to
-anyone. On the recipient's PC it downloads the tools to `%TEMP%`, runs the test, packs the results into a zip
+anyone. On the recipient's PC it downloads the tools to `%ProgramData%\cooling-test-tools`
+(closed to everyone but administrators), runs the test, packs the results into a zip
 to send back, and removes the tools and the PawnIO driver afterwards.
+The zip holds the PC name and the hardware list. The Windows account name is removed from the log.
+
+## Tests
+
+`tests\run-tests.ps1` checks the math, the thermal guard and the comparison on prepared data. It does not start any
+load, driver or fan control and needs no admin rights.
 
 ## Sensor driver
 
