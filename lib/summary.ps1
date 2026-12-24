@@ -112,3 +112,13 @@ function Invoke-RunSummary([string]$runDir) {
     $txt | Set-Content (Join-Path $runDir 'summary.txt') -Encoding UTF8
     $txt | ForEach-Object { Write-Host $_ }
 }
+
+# The archive is meant to be sent to somebody, so the log must not carry the account name. Start-Transcript puts it into
+# the header (which is localized, so the whole block goes), and paths may contain it too.
+function Hide-LogIdentity([string]$path) {
+    if (-not (Test-Path $path)) { return }
+    $text = [IO.File]::ReadAllText($path)
+    $text = $text -replace '\A\*{10,}\r?\n[\s\S]*?\*{10,}\r?\n', ''
+    if ($env:USERPROFILE) { $text = $text -replace [regex]::Escape($env:USERPROFILE), '%USERPROFILE%' }
+    [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding $true))
+}

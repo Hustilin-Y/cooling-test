@@ -3,11 +3,11 @@
 param(
     [string]$Label,
     [string]$RoomTemp,
-    [double]$IdleMin = 10,
-    [double]$FurMarkMin = 15,
-    [double]$PauseMin = 3,
-    [double]$CinebenchMin = 10,
-    [int]$WindowSec = 300,
+    [ValidateRange(0, 240)][double]$IdleMin = 10,
+    [ValidateRange(0, 240)][double]$FurMarkMin = 15,
+    [ValidateRange(0, 240)][double]$PauseMin = 3,
+    [ValidateRange(0, 240)][double]$CinebenchMin = 10,
+    [ValidateRange(10, 3600)][int]$WindowSec = 300,
     [ValidateSet('', 'standard', 'max', 'custom')][string]$Preset = '',
     [int]$FurMarkWidth = 0,
     [int]$FurMarkHeight = 0,
@@ -33,6 +33,7 @@ if ($Quick) { $IdleMin = 1; $FurMarkMin = 2; $PauseMin = 1; $CinebenchMin = 2; $
 
 $paths = Get-KitPaths
 $MinFreeMB = 200
+$MinLoadPercent = 50
 $CinebenchGraceSec = 300   # R23 доигрывает начатый проход после минимальной длительности
 
 function Read-Label {
@@ -79,18 +80,22 @@ function Read-CustomResolution {
     if ($m -in @('2', '4', '8')) { $script:Msaa = [int]$m }
 }
 
+# Returns $null if the text is not a sane room temperature.
+function ConvertTo-RoomTemp([string]$text) {
+    $d = 0.0
+    if ([double]::TryParse(($text.Trim() -replace ',', '.'), [Globalization.NumberStyles]::Float, $script:Inv, [ref]$d) -and $d -ge 5 -and $d -le 45) { $d } else { $null }
+}
+
 function Read-RoomTemp {
     while ($true) {
-        $a = (Read-Host 'Температура в комнате, °C (например 23.5)').Trim() -replace ',', '.'
-        $d = 0.0
-        if ([double]::TryParse($a, [Globalization.NumberStyles]::Float, $script:Inv, [ref]$d) -and $d -ge 5 -and $d -le 45) { return $d }
+        $d = ConvertTo-RoomTemp (Read-Host 'Температура в комнате, °C (например 23.5)')
+        if ($null -ne $d) { return $d }
         Write-Warn2 'Нужно число от 5 до 45.'
     }
 }
 
-# Выход до начала теста: в онлайн-версии не оставлять скачанное.
+# Leaving before the test starts. The downloaded tools are removed by the finally block of the preparation.
 function Exit-Early {
-    if ($paths.Online -and -not $KeepTools) { Remove-KitToolsAfterExit }
     if (-not $NoPause) { Read-Host 'Enter — закрыть' | Out-Null }
     exit 1
 }
@@ -121,50 +126,59 @@ function Save-Meta { $meta | ConvertTo-Json -Depth 6 | Set-Content (Join-Path $r
 Write-Host '==== Тест охлаждения ПК ====' -ForegroundColor White
 Write-Info "Папка набора: $($paths.Root)"
 if (-not (Test-IsAdmin)) { Write-Warn2 'Нет прав администратора: датчики CPU и материнской платы будут недоступны. Запускайте через run-test.bat.' }
-if ($paths.Online) {
-    Write-Info "Онлайн-версия: утилиты качаются в $($paths.Tools) и удаляются после теста."
-    try {
-        Assert-OnlineReady 1200
-        $failedTools = Install-KitTools
-        if ($failedTools) { Write-Warn2 "Не скачалось утилит: $failedTools." }
-    } catch {
-        Write-Err2 "Не могу скачать утилиты: $($_.Exception.Message)"
-        Remove-KitToolsAfterExit
-        if (-not $NoPause) { Read-Host 'Enter — закрыть' | Out-Null }
-        exit 1
-    }
-    if (-not $KeepTools -and -not $NoPause) {
-        $KeepTools = [switch]((Read-Host 'Оставить утилиты после теста для следующего прогона (after)? y — оставить, Enter — удалить').Trim() -match '^[yYдДтТ]')
-    }
-}
-if (-not (Test-Path $paths.LhmDll)) { Write-Err2 'Нет LibreHardwareMonitor в tools\. Сначала setup-tools.bat на ПК с интернетом.'; Exit-Early }
-foreach ($t in @(@($paths.FurMarkExe, 'FurMark 2'), @($paths.CinebenchExe, 'Cinebench R23'))) {
-    if (-not (Test-Path $t[0])) { Write-Warn2 "Нет $($t[1]) ($($t[0])) — эта фаза будет пропущена." }
-}
+if ($RoomTemp -and $null -eq (ConvertTo-RoomTemp $RoomTemp)) { Write-Err2 "-RoomTemp ${RoomTemp}: нужно число от 5 до 45."; Exit-Early }
 
-# Прошлый запуск мог быть убит, не удалив драйвер.
-if ((Test-IsAdmin) -and (Test-Path $paths.PawnMarker)) { Uninstall-PawnIoIfOurs }
-
-if (-not $Label) { $Label = Read-Label } else { $Label = Get-SafeName $Label }
-$room = if ($RoomTemp) { [double]::Parse(($RoomTemp -replace ',', '.'), $script:Inv) } else { Read-RoomTemp }
-if (-not $Preset) { $Preset = if ($FurMarkWidth -gt 0) { 'custom' } else { Read-Preset } }
-if ($Preset -eq 'custom' -and $FurMarkWidth -le 0) { Read-CustomResolution }
-$fm = Get-FurMarkPreset $Preset $FurMarkWidth $FurMarkHeight $FullScreen.IsPresent $Msaa
-Write-Ok "Нагрузка GPU: $($fm.Title) — $($fm.Description)"
-if ($fm.Note) { Write-Warn2 $fm.Note }
-
-New-Item -ItemType Directory -Force $paths.Results | Out-Null
+$prepared = $false
 try {
-    $drive = New-Object IO.DriveInfo ([IO.Path]::GetPathRoot((Resolve-Path $paths.Results).Path))
-    $freeMB = [math]::Floor($drive.AvailableFreeSpace / 1MB)
-    if ($freeMB -lt $MinFreeMB) { Write-Err2 "Мало места на $($drive.Name): $freeMB МБ, нужно минимум $MinFreeMB МБ."; Exit-Early }
-    Write-Ok "Свободно на $($drive.Name): $freeMB МБ."
-} catch { Write-Warn2 "Не удалось проверить свободное место: $($_.Exception.Message)" }
+    if ($paths.Online) {
+        Write-Info "Онлайн-версия: утилиты качаются в $($paths.Tools) и удаляются после теста."
+        try {
+            Assert-OnlineReady 1200
+            $failedTools = Install-KitTools
+            if ($failedTools) { Write-Warn2 "Не скачалось утилит: $failedTools." }
+        } catch {
+            Write-Err2 "Не могу скачать утилиты: $($_.Exception.Message)"
+            Exit-Early
+        }
+        if (-not $KeepTools -and -not $NoPause) {
+            $KeepTools = [switch]((Read-Host 'Оставить утилиты после теста для следующего прогона (after)? y — оставить, Enter — удалить').Trim() -match '^[yYдДтТ]')
+        }
+    }
+    Write-Info 'Проверяю файлы утилит...'
+    if (-not (Test-KitTool 'lhm')) { Write-Err2 'LibreHardwareMonitor в tools\ нет, или его файлы изменены. Запустите setup-tools.bat на ПК с интернетом.'; Exit-Early }
+    $loadReady = @{ furmark = Test-KitTool 'furmark'; cinebench = Test-KitTool 'cinebench' }
+    foreach ($t in @(@('furmark', 'FurMark 2'), @('cinebench', 'Cinebench R23'))) {
+        if (-not $loadReady[$t[0]]) { Write-Warn2 "$($t[1]) нет, или его файлы изменены. Эта фаза будет пропущена. Исправить: setup-tools.bat." }
+    }
 
-$stamp = Get-Date
-$runDir = Join-Path $paths.Results ('{0}_{1}_{2}' -f (Get-SafeName $env:COMPUTERNAME), $stamp.ToString('yyyyMMdd-HHmmss'), $Label)
-New-Item -ItemType Directory -Force $runDir | Out-Null
-try { Start-Transcript -Path (Join-Path $runDir 'run.log') | Out-Null } catch { }
+    # Прошлый запуск мог быть убит, не удалив драйвер.
+    if ((Test-IsAdmin) -and (Test-PawnMarker)) { Uninstall-PawnIoIfOurs }
+
+    if (-not $Label) { $Label = Read-Label } else { $Label = Get-SafeName $Label }
+    $room = if ($RoomTemp) { ConvertTo-RoomTemp $RoomTemp } else { Read-RoomTemp }
+    if (-not $Preset) { $Preset = if ($FurMarkWidth -gt 0) { 'custom' } else { Read-Preset } }
+    if ($Preset -eq 'custom' -and $FurMarkWidth -le 0) { Read-CustomResolution }
+    $fm = Get-FurMarkPreset $Preset $FurMarkWidth $FurMarkHeight $FullScreen.IsPresent $Msaa
+    Write-Ok "Нагрузка GPU: $($fm.Title) — $($fm.Description)"
+    if ($fm.Note) { Write-Warn2 $fm.Note }
+
+    New-Item -ItemType Directory -Force $paths.Results | Out-Null
+    try {
+        $drive = New-Object IO.DriveInfo ([IO.Path]::GetPathRoot((Resolve-Path $paths.Results).Path))
+        $freeMB = [math]::Floor($drive.AvailableFreeSpace / 1MB)
+        if ($freeMB -lt $MinFreeMB) { Write-Err2 "Мало места на $($drive.Name): $freeMB МБ, нужно минимум $MinFreeMB МБ."; Exit-Early }
+        Write-Ok "Свободно на $($drive.Name): $freeMB МБ."
+    } catch { Write-Warn2 "Не удалось проверить свободное место: $($_.Exception.Message)" }
+
+    $stamp = Get-Date
+    $runDir = Join-Path $paths.Results ('{0}_{1}_{2}' -f (Get-SafeName $env:COMPUTERNAME), $stamp.ToString('yyyyMMdd-HHmmss'), $Label)
+    New-Item -ItemType Directory -Force $runDir | Out-Null
+    try { Start-Transcript -Path (Join-Path $runDir 'run.log') | Out-Null } catch { }
+    $prepared = $true
+} finally {
+    # Ctrl+C or an early exit: do not leave the downloaded tools behind.
+    if (-not $prepared -and -not $KeepTools) { Remove-KitToolsAfterExit }
+}
 
 $limits = [ordered]@{
     'CPU Package' = $MaxCpuTemp; 'CPU Core Max' = $MaxCpuTemp
@@ -223,8 +237,7 @@ try {
     # Without a temperature sensor nothing can stop the load in time, so such a phase needs explicit consent.
     $guard = New-ThermalGuard $keys $sensors $limits
     foreach ($ph in $phases) {
-        $exe = switch ($ph.Name) { 'furmark' { $paths.FurMarkExe } 'cinebench' { $paths.CinebenchExe } default { $null } }
-        if (-not $exe -or -not (Test-Path $exe) -or (Test-GuardSensor $guard $ph.Name)) { continue }
+        if (-not $loadReady.ContainsKey($ph.Name) -or -not $loadReady[$ph.Name] -or (Test-GuardSensor $guard $ph.Name)) { continue }
         $w = "$($ph.Title): нет температуры $($script:GuardNodes[$ph.Name].Title), защита от перегрева работать не будет"
         Write-Warn2 "$w."
         $allowed = $AllowNoSensor.IsPresent
@@ -258,12 +271,12 @@ try {
         Write-Host "---- $($ph.Title): $([math]::Round($ph.PlannedSec / 60, 1)) мин ----" -ForegroundColor White
 
         if ($ph.Name -eq 'furmark') {
-            if (Test-Path $paths.FurMarkExe) {
+            if ($loadReady.furmark) {
                 $fmArgs = $fm.Args + @('--max-time', ($ph.PlannedSec + 30), '--no-score-box', '--disable-traces')
                 $load = Start-Process -FilePath $paths.FurMarkExe -ArgumentList $fmArgs -WorkingDirectory (Split-Path $paths.FurMarkExe) -PassThru -WindowStyle Normal
             } else { $ph.Status = 'skipped'; $ph.Note = 'нет FurMark'; continue }
         } elseif ($ph.Name -eq 'cinebench') {
-            if (Test-Path $paths.CinebenchExe) {
+            if ($loadReady.cinebench) {
                 $cbArgs = @('g_CinebenchCpuXTest=true', "g_CinebenchMinimumTestDuration=$($ph.PlannedSec)")
                 $load = Start-Process -FilePath $paths.CinebenchExe -ArgumentList $cbArgs -WorkingDirectory (Split-Path $paths.CinebenchExe) -PassThru -NoNewWindow `
                     -RedirectStandardOutput $cbOut -RedirectStandardError (Join-Path $runDir 'cinebench-errors.txt')
@@ -281,10 +294,16 @@ try {
         $sw = [Diagnostics.Stopwatch]::StartNew()
         $limit = if ($ph.Name -eq 'cinebench') { $ph.PlannedSec + $CinebenchGraceSec } else { $ph.PlannedSec }
         $tick = 0
+        $maxLoad = $null
+        $loadKey = switch ($ph.Name) { 'furmark' { 'GPU Load' } 'cinebench' { 'CPU Load' } default { $null } }
         while ($true) {
             $el = $sw.Elapsed.TotalSeconds
             if ($el -ge $limit) {
-                if ($ph.Name -eq 'cinebench') { $ph.Note = "Cinebench не завершился за $limit с — остановлен" }
+                if ($ph.Name -eq 'cinebench') {
+                    $ph.Status = 'aborted'
+                    $ph.Note = "Cinebench не завершился за $limit с, остановлен"
+                    $meta.Warnings.Add("$($ph.Title): $($ph.Note)")
+                }
                 break
             }
             if ($ph.Name -eq 'furmark' -and $el -ge $ph.PlannedSec) { break }
@@ -314,6 +333,7 @@ try {
             foreach ($s in $sensors) { [void]$sb.Append(',').Append((Format-Num (Get-SensorValue $s) 2)) }
             $writer.WriteLine($sb.ToString())
 
+            if ($loadKey -and $keys[$loadKey]) { $maxLoad = [math]::Max([double]$maxLoad, [double](Get-SensorValue $keys[$loadKey])) }
             $stopReason = Test-ThermalGuard $guard $ph.Name $swTotal.Elapsed.TotalSeconds
             if ($stopReason) {
                 Stop-Load $load $ph.Title $false   # stop first, report later
@@ -340,7 +360,16 @@ try {
         Stop-Load $load $ph.Title ($ph.Name -eq 'furmark')
         $load = $null
         $ph.ActualSec = [math]::Round($sw.Elapsed.TotalSeconds, 1)
-        if ($ph.Status -eq 'running') { $ph.Status = 'ok' }
+        if ($ph.Status -eq 'running') {
+            $ph.Status = 'ok'
+            if ($null -ne $maxLoad -and $maxLoad -lt $MinLoadPercent) {
+                # The program runs but does nothing, e.g. it shows an error window.
+                $ph.Status = 'no-load'
+                $ph.Note = "нагрузка не пошла: загрузка не выше $(Format-Num $maxLoad 0) %"
+                $meta.Warnings.Add("$($ph.Title): $($ph.Note)")
+                Write-Warn2 "$($ph.Title): $($ph.Note)."
+            }
+        }
         Save-Meta
         if ($stopReason) { break }
     }
@@ -356,7 +385,11 @@ try {
     if ($writer) { try { $writer.Flush(); $writer.Dispose() } catch { } }
     Set-KeepAwake $false
     foreach ($ph in $phases) {
-        if ($ph.Status -eq 'running') { $ph.Status = 'aborted'; if (-not $ph.Note) { $ph.Note = 'прервано' } }
+        if ($ph.Status -eq 'running') {
+            $ph.ActualSec = [math]::Round($swTotal.Elapsed.TotalSeconds - $ph.StartElapsed, 1)
+            $ph.Status = 'aborted'
+            if (-not $ph.Note) { $ph.Note = 'прервано' }
+        }
         elseif ($ph.Status -eq 'pending') { $ph.Status = 'not-run' }
     }
     $cbFile = Join-Path $runDir 'cinebench-output.txt'
@@ -373,6 +406,7 @@ try {
     Write-Host '==== Итоги ====' -ForegroundColor White
     try { Invoke-RunSummary $runDir } catch { Write-Err2 "Итоги не посчитаны: $($_.Exception.Message)" }
     try { Stop-Transcript | Out-Null } catch { }
+    try { Hide-LogIdentity (Join-Path $runDir 'run.log') } catch { Write-Warn2 "Имя пользователя в run.log не скрыто: $($_.Exception.Message)" }
     # Один файл, который удобно переслать.
     $zip = "$runDir.zip"
     try {
