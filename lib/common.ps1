@@ -94,11 +94,69 @@ public static class KitWin32 {
         public int dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
     }
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool EnumDisplaySettings(string dev, int mode, ref DEVMODE dm);
+
+    // Kill-on-close job: Windows closes its handle when our process ends for any reason and kills the processes in it.
+    [StructLayout(LayoutKind.Sequential)] struct JOB_BASIC {
+        public long PerProcessUserTimeLimit, PerJobUserTimeLimit; public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize; public uint ActiveProcessLimit;
+        public UIntPtr Affinity; public uint PriorityClass, SchedulingClass;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct JOB_EXTENDED {
+        public JOB_BASIC Basic;
+        public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes;
+        public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateJobObject(IntPtr attrs, string name);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref JOB_EXTENDED info, int size);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    static IntPtr killJob = IntPtr.Zero;
+    public static void KillWithUs(IntPtr process) {
+        if (killJob == IntPtr.Zero) {
+            IntPtr job = CreateJobObject(IntPtr.Zero, null);
+            if (job == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+            JOB_EXTENDED info = new JOB_EXTENDED();
+            info.Basic.LimitFlags = 0x2000;   // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if (!SetInformationJobObject(job, 9, ref info, Marshal.SizeOf(typeof(JOB_EXTENDED)))) throw new System.ComponentModel.Win32Exception();
+            killJob = job;
+        }
+        if (!AssignProcessToJobObject(killJob, process)) throw new System.ComponentModel.Win32Exception();
+    }
+
+    // Runs on closing the window, logoff and shutdown. PowerShell skips "finally" in these cases.
+    delegate bool CtrlHandler(int type);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetConsoleCtrlHandler(CtrlHandler handler, bool add);
+    static CtrlHandler ctrlHandler;   // keeps the delegate alive
+    static Action closeAction;
+    public static volatile bool Closing;
+    public static void OnClose(Action action) {
+        closeAction = action;
+        if (ctrlHandler != null) return;
+        CtrlHandler h = delegate(int type) {
+            if (type >= 2) { Closing = true; try { closeAction(); } catch { } }
+            return false;
+        };
+        if (!SetConsoleCtrlHandler(h, true)) throw new System.ComponentModel.Win32Exception();
+        ctrlHandler = h;
+    }
 }
 '@
     # Иначе при масштабировании экрана Windows отдаёт нашему процессу «виртуальные» размеры.
     [void][KitWin32]::SetProcessDPIAware()
 }
+
+# Ties a load process to this one: it dies with us even if the window is closed or PowerShell is killed.
+function Add-ToKillJob($proc) {
+    Initialize-KitWin32
+    [KitWin32]::KillWithUs($proc.Handle)
+}
+
+# $action must be a delegate of a .NET method: a script block cannot run on the console handler thread.
+function Register-CloseAction([Action]$action) {
+    Initialize-KitWin32
+    [KitWin32]::OnClose($action)
+}
+
+function Test-ConsoleClosing { [KitWin32]::Closing }
 
 # Не даём системе уснуть / погасить экран во время теста (без изменения настроек).
 function Set-KeepAwake([bool]$on) {
@@ -280,8 +338,12 @@ function Update-Hardware($computer) {
     foreach ($hw in $computer.Hardware) { Update-HwNode $hw }
 }
 
+# Devices whose last update failed: LHM keeps the old values, and they must not pass for live ones.
+$script:FailedHw = @{}
+
 function Update-HwNode($hw) {
-    try { $hw.Update() } catch { }
+    $id = $hw.Identifier.ToString()
+    try { $hw.Update(); $script:FailedHw.Remove($id) } catch { $script:FailedHw[$id] = $true }
     foreach ($sub in $hw.SubHardware) { Update-HwNode $sub }
 }
 
@@ -307,6 +369,7 @@ function Get-SensorList($computer) {
                 Name    = $s.Name
                 HwName  = $hw.Name
                 HwType  = $rootHw.HardwareType.ToString()
+                HwId    = $hw.Identifier.ToString()
                 Id      = $s.Identifier.ToString()
             })
         }
@@ -317,6 +380,7 @@ function Get-SensorList($computer) {
 }
 
 function Get-SensorValue($entry) {
+    if ($script:FailedHw.ContainsKey($entry.HwId)) { return $null }
     $v = $entry.Sensor.Value
     if ($null -eq $v) { return $null }
     $d = [double]$v
@@ -361,10 +425,10 @@ function Find-KeySensors($sensors) {
     $types = @($sensors | ForEach-Object { $_.HwType } | Select-Object -Unique)
     # Дискретная видеокарта приоритетнее встроенной.
     $gpuType = @('GpuNvidia', 'GpuAmd', 'GpuIntel') | Where-Object { $types -contains $_ } | Select-Object -First 1
-    $gpu = if ($gpuType) {
+    $gpu = @(if ($gpuType) {
         $firstGpu = ($sensors | Where-Object { $_.HwType -eq $gpuType } | Select-Object -First 1).HwName
         @($sensors | Where-Object { $_.HwType -eq $gpuType -and $_.HwName -eq $firstGpu })
-    } else { @() }
+    })
     $cpu = @($sensors | Where-Object { $_.HwType -eq 'Cpu' })
     $g = @($gpuType); $c = @('Cpu')
 

@@ -13,6 +13,11 @@ param(
     [int]$FurMarkHeight = 0,
     [switch]$FullScreen,
     [ValidateSet(0, 2, 4, 8)][int]$Msaa = 0,
+    [ValidateRange(50, 115)][double]$MaxCpuTemp = 100,
+    [ValidateRange(50, 115)][double]$MaxGpuTemp = 90,
+    [ValidateRange(50, 115)][double]$MaxHotSpotTemp = 110,
+    [ValidateRange(50, 115)][double]$MaxGpuMemTemp = 110,
+    [switch]$AllowNoSensor,
     [switch]$Quick,
     [switch]$NoDriver,
     [switch]$KeepTools,
@@ -20,6 +25,7 @@ param(
 )
 
 . (Join-Path $PSScriptRoot 'lib\common.ps1')
+. (Join-Path $PSScriptRoot 'lib\protection.ps1')
 . (Join-Path $PSScriptRoot 'lib\summary.ps1')
 . (Join-Path $PSScriptRoot 'lib\tools.ps1')
 
@@ -160,6 +166,11 @@ $runDir = Join-Path $paths.Results ('{0}_{1}_{2}' -f (Get-SafeName $env:COMPUTER
 New-Item -ItemType Directory -Force $runDir | Out-Null
 try { Start-Transcript -Path (Join-Path $runDir 'run.log') | Out-Null } catch { }
 
+$limits = [ordered]@{
+    'CPU Package' = $MaxCpuTemp; 'CPU Core Max' = $MaxCpuTemp
+    'GPU Core' = $MaxGpuTemp; 'GPU Hot Spot' = $MaxHotSpotTemp; 'GPU Memory Junction' = $MaxGpuMemTemp
+}
+
 $phases = @(
     [pscustomobject]@{ Name = 'idle';      Title = 'Простой';        PlannedSec = [int]($IdleMin * 60) },
     [pscustomobject]@{ Name = 'furmark';   Title = 'FurMark 2 (GPU)'; PlannedSec = [int]($FurMarkMin * 60) },
@@ -174,7 +185,7 @@ $meta = [ordered]@{
     RoomTemp = $room
     Started = $stamp.ToString('yyyy-MM-dd HH:mm:ss')
     Finished = $null
-    Settings = [ordered]@{ WindowSec = $WindowSec; Preset = $fm.Name; FurMark = $fm.Description; FurMarkActual = $null; Screen = $fm.Screen; Admin = (Test-IsAdmin) }
+    Settings = [ordered]@{ WindowSec = $WindowSec; Preset = $fm.Name; FurMark = $fm.Description; FurMarkActual = $null; Screen = $fm.Screen; Admin = (Test-IsAdmin); Limits = $limits }
     Phases = $phases
     KeySensors = [ordered]@{}
     CinebenchScore = $null
@@ -188,6 +199,7 @@ $weInstalledPawn = $false
 $computer = $null
 $writer = $null
 $load = $null
+$stopReason = $null
 $swTotal = [Diagnostics.Stopwatch]::StartNew()
 
 try {
@@ -208,6 +220,20 @@ try {
         else { Write-Ok ('{0,-20} {1,7} {2,-3} ({3})' -f $k, (Format-Num (Get-SensorValue $s)), $s.Unit, $s.Column) }
     }
 
+    # Without a temperature sensor nothing can stop the load in time, so such a phase needs explicit consent.
+    $guard = New-ThermalGuard $keys $sensors $limits
+    foreach ($ph in $phases) {
+        $exe = switch ($ph.Name) { 'furmark' { $paths.FurMarkExe } 'cinebench' { $paths.CinebenchExe } default { $null } }
+        if (-not $exe -or -not (Test-Path $exe) -or (Test-GuardSensor $guard $ph.Name)) { continue }
+        $w = "$($ph.Title): нет температуры $($script:GuardNodes[$ph.Name].Title), защита от перегрева работать не будет"
+        Write-Warn2 "$w."
+        $allowed = $AllowNoSensor.IsPresent
+        if (-not $allowed -and -not $NoPause) { $allowed = (Read-Host 'Всё равно запустить эту нагрузку? (y/N)').Trim() -match '^[yYдДтТ]' }
+        if ($allowed) { $guard.Unguarded[$ph.Name] = $true; $meta.Warnings.Add($w) }
+        else { $ph.Status = 'skipped'; $ph.Note = 'нет датчика температуры'; Write-Warn2 "$($ph.Title): фаза будет пропущена." }
+    }
+    Write-Info "Пределы: CPU $MaxCpuTemp C, GPU $MaxGpuTemp C, Hot Spot $MaxHotSpotTemp C, память GPU $MaxGpuMemTemp C. При превышении тест остановится."
+
     Get-SystemInfoText $sensors | Set-Content (Join-Path $runDir 'system-info.txt') -Encoding UTF8
     $sensors | Select-Object Column, Type, Unit, Name, HwName, HwType, Id | Export-Csv (Join-Path $runDir 'sensors.csv') -NoTypeInformation -Encoding UTF8
     Save-Meta
@@ -224,6 +250,7 @@ try {
     $cbOut = Join-Path $runDir 'cinebench-output.txt'
 
     foreach ($ph in $phases) {
+        if ($ph.Status -eq 'skipped') { continue }
         $ph.Status = 'running'
         $ph.StartElapsed = [math]::Round($swTotal.Elapsed.TotalSeconds, 1)
         $load = $null
@@ -242,7 +269,14 @@ try {
                     -RedirectStandardOutput $cbOut -RedirectStandardError (Join-Path $runDir 'cinebench-errors.txt')
             } else { $ph.Status = 'skipped'; $ph.Note = 'нет Cinebench'; continue }
         }
-        if ($load) { $null = $load.Handle }   # чтобы ExitCode был доступен в PowerShell 5.1
+        if ($load) {
+            $null = $load.Handle   # чтобы ExitCode был доступен в PowerShell 5.1
+            try { Add-ToKillJob $load }
+            catch {
+                $w = "$($ph.Title): нагрузка не привязана к окну, при его закрытии продолжит работать"
+                $meta.Warnings.Add($w); Write-Warn2 "$w ($($_.Exception.Message))."
+            }
+        }
 
         $sw = [Diagnostics.Stopwatch]::StartNew()
         $limit = if ($ph.Name -eq 'cinebench') { $ph.PlannedSec + $CinebenchGraceSec } else { $ph.PlannedSec }
@@ -280,6 +314,17 @@ try {
             foreach ($s in $sensors) { [void]$sb.Append(',').Append((Format-Num (Get-SensorValue $s) 2)) }
             $writer.WriteLine($sb.ToString())
 
+            $stopReason = Test-ThermalGuard $guard $ph.Name $swTotal.Elapsed.TotalSeconds
+            if ($stopReason) {
+                Stop-Load $load $ph.Title $false   # stop first, report later
+                $ph.Status = 'aborted'
+                $ph.Note = $stopReason
+                $meta.Warnings.Add("Тест остановлен защитой: $stopReason")
+                Write-Host ''
+                Write-Err2 "Тест остановлен защитой: $stopReason."
+                break
+            }
+
             $st = '{0} {1:mm\:ss}/{2:mm\:ss}' -f $ph.Name, [TimeSpan]::FromSeconds($el), [TimeSpan]::FromSeconds($ph.PlannedSec)
             foreach ($pair in @(@('GPU Core', 'GPU'), @('GPU Hot Spot', 'HS'), @('GPU Memory Junction', 'MJ'), @('GPU Power', 'GPU W'), @('CPU Package', 'CPU'), @('CPU Power', 'CPU W'))) {
                 if ($keys[$pair[0]]) { $st += " | $($pair[1]) $(Format-Num (Get-SensorValue $keys[$pair[0]]) 0)" }
@@ -297,6 +342,7 @@ try {
         $ph.ActualSec = [math]::Round($sw.Elapsed.TotalSeconds, 1)
         if ($ph.Status -eq 'running') { $ph.Status = 'ok' }
         Save-Meta
+        if ($stopReason) { break }
     }
 } catch {
     $meta.Error = $_.Exception.Message
@@ -342,4 +388,4 @@ try {
 }
 
 if (-not $NoPause) { Read-Host 'Enter — закрыть' | Out-Null }
-if ($meta.Error) { exit 1 }
+if ($meta.Error -or $stopReason) { exit 1 }

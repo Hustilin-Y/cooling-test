@@ -32,7 +32,7 @@ function Select-Run($runs, [string]$prompt, [int]$default) {
 function HtmlEnc([string]$s) { [Net.WebUtility]::HtmlEncode($s) }
 
 try {
-    $runs = Get-Runs
+    $runs = @(Get-Runs)
     if ($runs.Count -lt 2) { throw "В $($paths.Results) нужно минимум два завершённых прогона (с summary.csv), найдено: $($runs.Count)." }
 
     if ($Before -and $After) {
@@ -64,7 +64,7 @@ try {
     }
     $diff = { param($x, $y) if ($null -ne $x -and $null -ne $y) { [math]::Round($y - $x, 2) } else { $null } }
 
-    $rows = foreach ($ra in $sa) {
+    $rows = @(foreach ($ra in $sa) {
         $rb = $idx["$($ra.Phase)|$($ra.Metric)"]
         if (-not $rb) { continue }
         $aAvg = & $num $ra.Avg; $bAvg = & $num $rb.Avg; $aMax = & $num $ra.Max; $bMax = & $num $rb.Max
@@ -75,18 +75,38 @@ try {
             A_Max = $aMax; B_Max = $bMax; dMax = (& $diff $aMax $bMax)
             A_AvgMinusRoom = $aRoom; B_AvgMinusRoom = $bRoom; dAvgMinusRoom = (& $diff $aRoom $bRoom)
         }
-    }
+    })
     # Порядок как в summary.csv прогона A: фазы по ходу теста, ключевые метрики в порядке KeyDefs.
-    $rows = @($rows)
 
-    $phaseIssue = @{}
-    foreach ($pair in @(@('A', $a), @('B', $b))) {
-        foreach ($p in $pair[1].Meta.Phases) {
-            if ($p.Status -ne 'ok') { $phaseIssue[$p.Name] = @($phaseIssue[$p.Name]) + "$($pair[0]): $($p.Status) $($p.Note)".Trim() | Where-Object { $_ } }
+    # Everything that makes a phase hard or impossible to compare. Checked for all phases of both runs,
+    # because a phase missing from one summary has no rows and would silently drop out of the report.
+    $phaseNames = @(@($a.Meta.Phases) + @($b.Meta.Phases) | ForEach-Object { $_.Name } | Select-Object -Unique)
+    $phaseIssues = @{}
+    foreach ($name in $phaseNames) {
+        $issues = New-Object System.Collections.Generic.List[string]
+        $planned = @{}; $metrics = @{}
+        foreach ($side in @(@('A', $a, $sa), @('B', $b, $sb))) {
+            $id = $side[0]
+            $p = $side[1].Meta.Phases | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+            # A phase can be 'ok' and still carry a note, e.g. Cinebench stopped by timeout.
+            if ($p -and ($p.Status -ne 'ok' -or $p.Note)) { $issues.Add("${id}: $($p.Status) $($p.Note)".Trim()) }
+            $planned[$id] = if ($p) { [int]$p.PlannedSec } else { $null }
+            $metrics[$id] = @($side[2] | Where-Object { $_.Phase -eq $name -and $_.Group -eq 'key' } | ForEach-Object { $_.Metric })
+            if (-not $metrics[$id]) { $issues.Add("в $id нет данных, сравнить нельзя") }
         }
+        if ($null -ne $planned.A -and $null -ne $planned.B -and $planned.A -ne $planned.B) {
+            $issues.Add("разная длительность: A $($planned.A) с, B $($planned.B) с")
+        }
+        if ($metrics.A -and $metrics.B) {
+            $onlyA = @($metrics.A | Where-Object { $metrics.B -notcontains $_ })
+            $onlyB = @($metrics.B | Where-Object { $metrics.A -notcontains $_ })
+            if ($onlyA) { $issues.Add("нет в B: $($onlyA -join ', ')") }
+            if ($onlyB) { $issues.Add("нет в A: $($onlyB -join ', ')") }
+        }
+        $phaseIssues[$name] = $issues
     }
     function Get-PhaseIssue([string]$ph) {
-        if ($phaseIssue.ContainsKey($ph)) { "Фаза не прошла полностью ($($phaseIssue[$ph] -join '; ')) — сравнение по ней неточное." }
+        if ($phaseIssues[$ph].Count) { "Фаза сравнима не полностью: $($phaseIssues[$ph] -join '. ')." }
     }
     $baseName = 'compare_{0}__vs__{1}' -f $a.Name, $b.Name
     $csvOut = Join-Path $paths.Results "$baseName.csv"
@@ -104,24 +124,28 @@ try {
         $names = $s.PSObject.Properties.Name
         $preset = if ($names -contains 'Preset') { $s.Preset } else { 'standard' }
         $desc = if ($names -contains 'FurMark') { $s.FurMark } else { '' }
-        $act = if ($names -contains 'FurMarkActual' -and $s.FurMarkActual) { " (факт. $($s.FurMarkActual))" } else { '' }
-        "$preset — $desc$act"
+        $act = if ($names -contains 'FurMarkActual') { [string]$s.FurMarkActual } else { '' }
+        [pscustomobject]@{ Requested = "$preset — $desc"; Actual = $act; Text = "$preset — $desc" + $(if ($act) { " (факт. $act)" }) }
     }
     $loadA = & $loadOf $a.Meta; $loadB = & $loadOf $b.Meta
     $hdr = @(
-        "A (до):    $($a.Name)  комната $(Format-Num $a.Meta.RoomTemp) C  Cinebench $($a.Meta.CinebenchScore)  нагрузка GPU: $loadA",
-        "B (после): $($b.Name)  комната $(Format-Num $b.Meta.RoomTemp) C  Cinebench $($b.Meta.CinebenchScore)  нагрузка GPU: $loadB",
+        "A (до):    $($a.Name)  комната $(Format-Num $a.Meta.RoomTemp) C  Cinebench $($a.Meta.CinebenchScore)  нагрузка GPU: $($loadA.Text)",
+        "B (после): $($b.Name)  комната $(Format-Num $b.Meta.RoomTemp) C  Cinebench $($b.Meta.CinebenchScore)  нагрузка GPU: $($loadB.Text)",
         'Δ = B − A. Для температур честнее смотреть Δ(ср.−комн.): она учитывает разную температуру в комнате. Минус = стало холоднее.'
     )
-    if ($loadA -ne $loadB) { $hdr += 'ВНИМАНИЕ: нагрузка FurMark в прогонах разная — сравнение GPU в фазе furmark некорректно.' }
+    # The actual frame size may be undetected in one run, that alone does not mean a different load.
+    if ($loadA.Requested -ne $loadB.Requested -or ($loadA.Actual -and $loadB.Actual -and $loadA.Actual -ne $loadB.Actual)) { $hdr += 'ВНИМАНИЕ: нагрузка FurMark в прогонах разная — сравнение GPU в фазе furmark некорректно.' }
+    $winA = [int]$a.Meta.Settings.WindowSec; $winB = [int]$b.Meta.Settings.WindowSec
+    if ($winA -ne $winB) { $hdr += "ВНИМАНИЕ: окно усреднения разное (A $winA с, B $winB с). Средние и максимумы напрямую не сравнимы." }
     Write-Host ''
     $hdr | ForEach-Object { if ($_ -like 'ВНИМАНИЕ*') { Write-Warn2 $_ } else { Write-Host $_ } }
     $show = if ($All) { $rows } else { @($rows | Where-Object { $_.Group -ne 'raw' }) }
-    foreach ($ph in ($show | Select-Object -ExpandProperty Phase -Unique)) {
+    foreach ($ph in $phaseNames) {
         Write-Host ''
         Write-Host "== $ph" -ForegroundColor White
         $bad = Get-PhaseIssue $ph
         if ($bad) { Write-Warn2 $bad }
+        if (-not @($show | Where-Object { $_.Phase -eq $ph })) { continue }
         Write-Host ('  {0,-26} {1,8} {2,8} {3,8}   {4,8} {5,8} {6,8}   {7,10}' -f 'Метрика', 'A ср.', 'B ср.', 'Δ ср.', 'A макс', 'B макс', 'Δ макс', 'Δ ср.−комн')
         foreach ($r in ($show | Where-Object { $_.Phase -eq $ph })) {
             $line = ('  {0,-26} {1,8} {2,8} {3,8}   {4,8} {5,8} {6,8}   {7,10}  {8}' -f $r.Metric, (Format-Num $r.A_Avg), (Format-Num $r.B_Avg), (Format-Num $r.dAvg), (Format-Num $r.A_Max), (Format-Num $r.B_Max), (Format-Num $r.dMax), (Format-Num $r.dAvgMinusRoom), $r.Unit)
@@ -146,7 +170,7 @@ td:first-child,th:first-child{text-align:left;white-space:normal} .good{color:va
 details{margin-top:16px} summary{cursor:pointer;color:var(--mut)}
 </style></head><body><h1>Сравнение охлаждения: $(HtmlEnc $a.Meta.Label) → $(HtmlEnc $b.Meta.Label)</h1>
 "@)
-    foreach ($l in $hdr) { [void]$h.Append("<p>$(HtmlEnc $l)</p>") }
+    foreach ($l in $hdr) { $cls = if ($l -like 'ВНИМАНИЕ*') { ' class="bad"' } else { '' }; [void]$h.Append("<p$cls>$(HtmlEnc $l)</p>") }
     $cell = {
         param($v, $isTemp)
         if ($null -eq $v) { return '<td></td>' }
@@ -162,10 +186,11 @@ details{margin-top:16px} summary{cursor:pointer;color:var(--mut)}
         }
         [void]$h.Append('</table>')
     }
-    foreach ($ph in ($rows | Select-Object -ExpandProperty Phase -Unique)) {
+    foreach ($ph in $phaseNames) {
         [void]$h.Append("<h2>$(HtmlEnc $ph)</h2>")
         $bad = Get-PhaseIssue $ph
         if ($bad) { [void]$h.Append("<p class=`"bad`">$(HtmlEnc $bad)</p>") }
+        if (-not @($rows | Where-Object { $_.Phase -eq $ph })) { continue }
         & $table @($rows | Where-Object { $_.Phase -eq $ph -and $_.Group -ne 'raw' })
         $raw = @($rows | Where-Object { $_.Phase -eq $ph -and $_.Group -eq 'raw' })
         if ($raw) { [void]$h.Append('<details><summary>Все датчики температуры и вентиляторов</summary>'); & $table $raw; [void]$h.Append('</details>') }
