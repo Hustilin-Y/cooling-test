@@ -29,9 +29,86 @@ $script:ToolItems = @(
     }
 )
 
+# Extensions that can carry code. Other files (settings, scores) are changed by the tools themselves.
+$script:CodeExtensions = @('.exe', '.dll', '.xdl64', '.lua', '.gxl')
+
+# Relative path => SHA256 for one tool folder.
+function Get-ToolHashes([string]$dest) {
+    $map = @{}
+    foreach ($line in [IO.File]::ReadAllLines((Join-Path $script:KitRoot 'lib\tool-hashes.txt'))) {
+        if ($line -match "^([0-9A-F]{64}) $([regex]::Escape($dest))/(.+)$") { $map[$Matches[2]] = $Matches[1] }
+    }
+    $map
+}
+
+# True if the folder has exactly the expected code files. An extra DLL counts too: Windows would load it from there.
+function Test-ToolFiles([string]$dir, $hashes) {
+    if (-not $hashes.Count -or -not (Test-Path $dir)) { return $false }
+    $root = (Get-Item $dir -Force).FullName.TrimEnd('\')
+    $files = @(Get-ChildItem $root -Recurse -File -Force | Where-Object { $script:CodeExtensions -contains $_.Extension })
+    if ($files.Count -ne $hashes.Count) { return $false }
+    foreach ($f in $files) {
+        $rel = $f.FullName.Substring($root.Length + 1).Replace('\', '/')
+        if (-not $hashes.ContainsKey($rel) -or (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash -ne $hashes[$rel]) { return $false }
+    }
+    $true
+}
+
+# The tool is complete and unchanged. Checked once per run: Cinebench alone takes several seconds.
+$script:ToolOk = @{}
 function Test-KitTool([string]$id) {
-    $it = $script:ToolItems | Where-Object { $_.Id -eq $id }
-    Test-Path (Join-Path (Join-Path (Get-KitPaths).Tools $it.Dest) $it.Check)
+    if (-not $script:ToolOk.ContainsKey($id)) {
+        $it = $script:ToolItems | Where-Object { $_.Id -eq $id }
+        $script:ToolOk[$id] = Test-ToolFiles (Join-Path (Get-KitPaths).Tools $it.Dest) (Get-ToolHashes $it.Dest)
+    }
+    $script:ToolOk[$id]
+}
+
+# Only administrators and the system may own or touch the folder.
+function Test-AdminOnlyAcl($acl) {
+    $allowed = @('S-1-5-32-544', 'S-1-5-18')
+    $sid = [Security.Principal.SecurityIdentifier]
+    if ($allowed -notcontains $acl.GetOwner($sid).Value) { return $false }
+    foreach ($r in $acl.GetAccessRules($true, $true, $sid)) {
+        if ($r.AccessControlType -eq 'Allow' -and $allowed -notcontains $r.IdentityReference.Value) { return $false }
+    }
+    $true
+}
+
+function New-AdminOnlyAcl {
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.SetOwner((New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'))
+    foreach ($s in 'S-1-5-32-544', 'S-1-5-18') {
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+            (New-Object Security.Principal.SecurityIdentifier $s), 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+    }
+    $acl
+}
+
+# Creates the tools folder. The elevated online run needs it closed to other users. A folder that somebody else
+# prepared under the same name is refused, not reused.
+function Initialize-ToolsDir {
+    $paths = Get-KitPaths
+    if (-not $paths.Online -or -not (Test-IsAdmin)) { New-Item -ItemType Directory -Force $paths.Tools | Out-Null; return }
+    if (-not (Test-Path -LiteralPath $paths.Tools)) { [void][IO.Directory]::CreateDirectory($paths.Tools, (New-AdminOnlyAcl)) }
+    $item = Get-Item -LiteralPath $paths.Tools -Force
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not (Test-AdminOnlyAcl $item.GetAccessControl())) {
+        throw "папка $($paths.Tools) доступна не только администраторам, использовать её небезопасно. Удалите её и запустите снова."
+    }
+}
+
+# Online: the tools folder was made by the kit, so it may be deleted.
+function Test-OwnToolsDir {
+    $paths = Get-KitPaths
+    if (-not $paths.Online -or -not (Test-Path (Join-Path $paths.Tools 'cooling-test-tools.txt'))) { return $false }
+    if (-not (Test-IsAdmin)) { return $true }
+    $item = Get-Item -LiteralPath $paths.Tools -Force
+    -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and (Test-AdminOnlyAcl $item.GetAccessControl())
+}
+
+function Enable-Tls12 {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 }
 
 # Скачивает недостающие утилиты (или указанные в -Only). Возвращает число неудач.
@@ -39,14 +116,16 @@ function Install-KitTools([string[]]$Only, [switch]$Force) {
     $paths = Get-KitPaths
     $oldProgress = $ProgressPreference
     $ProgressPreference = 'SilentlyContinue'   # с прогресс-баром Invoke-WebRequest в 5.1 качает в разы медленнее
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    Enable-Tls12
 
     $items = @($script:ToolItems | Where-Object { -not $Only -or $Only -contains $_.Id })
+    if ($paths.Online -and (Test-Path -LiteralPath $paths.Tools)) { Initialize-ToolsDir }   # check before trusting what is inside
     $todo = @($items | Where-Object { $Force -or -not (Test-KitTool $_.Id) })
     if ($todo.Count -eq 0) { $ProgressPreference = $oldProgress; return 0 }
 
     $tmp = Join-Path $paths.Tools '_download'
-    New-Item -ItemType Directory -Force $paths.Tools, $tmp | Out-Null
+    Initialize-ToolsDir
+    New-Item -ItemType Directory -Force $tmp | Out-Null
     # Метка «папка создана набором»: удалять её автоматически можно только с ней.
     Set-Content (Join-Path $paths.Tools 'cooling-test-tools.txt') 'Утилиты набора cooling-test. Папку можно удалить.' -Encoding UTF8
     $failed = 0
@@ -81,7 +160,8 @@ function Install-KitTools([string[]]$Only, [switch]$Force) {
                 Move-Item $file (Join-Path $dest $it.Check) -Force
             }
             Get-ChildItem $dest -Recurse -File | Unblock-File -ErrorAction SilentlyContinue
-            if (-not (Test-Path (Join-Path $dest $it.Check))) { throw "после распаковки нет $($it.Check)" }
+            $script:ToolOk.Remove($it.Id)
+            if (-not (Test-KitTool $it.Id)) { throw 'после распаковки набор файлов не совпал с ожидаемым' }
             Write-Ok "$($it.Name): готово."
         } catch {
             $failed++
@@ -95,20 +175,27 @@ function Install-KitTools([string[]]$Only, [switch]$Force) {
 
 # Онлайн-режим: удалить скачанные утилиты. Библиотеку LHM, загруженную в процесс, удалить нельзя,
 # пока он жив, поэтому удаление делает отдельный скрытый процесс после нашего выхода.
+function Get-RemovalCommand([string]$dir, [int]$waitPid) {
+    $q = "'" + $dir.Replace("'", "''") + "'"
+    "Wait-Process -Id $waitPid -ErrorAction SilentlyContinue; Start-Sleep -Seconds 2; " +
+    "for (`$i = 0; `$i -lt 10 -and (Test-Path -LiteralPath $q); `$i++) { Remove-Item -LiteralPath $q -Recurse -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 2 }"
+}
+
+$script:RemovalStarted = $false
 function Remove-KitToolsAfterExit {
     $paths = Get-KitPaths
-    if (-not $paths.Online) { return }
-    $dir = $paths.Tools
-    if (-not (Test-Path (Join-Path $dir 'cooling-test-tools.txt'))) { return }
-    $cmd = "Wait-Process -Id $PID -ErrorAction SilentlyContinue; Start-Sleep -Seconds 2; " +
-           "for (`$i = 0; `$i -lt 10 -and (Test-Path -LiteralPath '$dir'); `$i++) { Remove-Item -LiteralPath '$dir' -Recurse -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 2 }"
-    Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $cmd | Out-Null
-    Write-Ok "Скачанные утилиты ($dir) удалятся сразу после закрытия окна."
+    if ($script:RemovalStarted -or -not (Test-OwnToolsDir)) { return }
+    # Encoded: quotes and spaces in the path survive the command line.
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((Get-RemovalCommand $paths.Tools $PID)))
+    Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded | Out-Null
+    $script:RemovalStarted = $true
+    Write-Ok "Скачанные утилиты ($($paths.Tools)) удалятся сразу после закрытия окна."
 }
 
 # Онлайн-режим: перед загрузкой проверить интернет и место во временной папке.
 function Assert-OnlineReady([int]$needMB) {
     $paths = Get-KitPaths
+    Enable-Tls12
     try {
         $drive = New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($paths.Tools))
         $free = [math]::Floor($drive.AvailableFreeSpace / 1MB)
